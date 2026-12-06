@@ -1,0 +1,396 @@
+//==========================================================================
+// Name:            freedv_interface.cpp
+// Purpose:         Implements a wrapper around the Codec2 FreeDV interface.
+// Created:         March 31, 2021
+// Authors:         Mooneer Salem
+// 
+// License:
+//
+//  This program is free software; you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License version 2.1,
+//  as published by the Free Software Foundation.  This program is
+//  distributed in the hope that it will be useful, but WITHOUT ANY
+//  WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public
+//  License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program; if not, see <http://www.gnu.org/licenses/>.
+//
+//==========================================================================
+
+#if defined(__clang__)
+#if defined(__has_feature) && __has_feature(realtime_sanitizer)
+#include <sanitizer/rtsan_interface.h>
+#endif // defined(__has_feature) && __has_feature(realtime_sanitizer)
+#endif // defined(__clang__)
+
+#include <future>
+#include <atomic>
+
+#include "main.h"
+#include "LegacyModem.h"
+#include "lpcnet.h"
+#include "pipeline/RADEReceiveStep.h"
+#include "pipeline/RADETransmitStep.h"
+#include "pipeline/AudioPipeline.h"
+#include "pipeline/BandwidthExpandStep.h"
+#include "pipeline/EitherOrStep.h"
+
+#include "util/logging/ulog.h"
+
+using namespace std::placeholders;
+
+#include <wx/string.h>
+extern wxString utFreeDVMode;
+
+extern std::atomic<bool> g_bwExpandEnabled;
+
+FreeDVInterface::FreeDVInterface() :
+    textRxFunc_(nullptr),
+    modemStatsList_(nullptr),
+    rade_(nullptr),
+    lpcnetEncState_(nullptr),
+    radeTxStep_(nullptr),
+    sync_(0),
+    rxFreqOffset_(0.0f),
+    radeTextPtr_(nullptr),
+    reliableTextFifo_(RELIABLE_TEXT_FIFO_SIZE + 1)
+{
+    // empty
+}
+
+FreeDVInterface::~FreeDVInterface()
+{
+    if (isRunning()) stop();
+}
+
+void FreeDVInterface::OnRadeTextRx_(rade_text_t, const char* txt_ptr, int, void* state) 
+{
+    log_info("FreeDVInterface::OnRadeTextRx_: received %s", txt_ptr);
+    
+    FreeDVInterface* obj = (FreeDVInterface*)state;
+    assert(obj != nullptr);
+    
+    char tmpBuf[RELIABLE_TEXT_FIFO_SIZE];
+    memset(tmpBuf, 0, RELIABLE_TEXT_FIFO_SIZE);
+    strncpy(tmpBuf, txt_ptr, RELIABLE_TEXT_FIFO_SIZE - 1);
+    obj->reliableTextFifo_.write(tmpBuf, RELIABLE_TEXT_FIFO_SIZE);
+}
+
+void FreeDVInterface::resetReliableText()
+{
+    std::unique_lock<std::mutex> lock(reliableTextMutex_);
+    receivedReliableText_ = "";
+    reliableTextFifo_.reset();
+}
+
+const char* FreeDVInterface::getReliableText()
+{    
+    std::unique_lock<std::mutex> lock(reliableTextMutex_);
+    
+    if (reliableTextFifo_.numUsed() > 0)
+    {
+        char tmpBuf[RELIABLE_TEXT_FIFO_SIZE] = { 0 };
+        if (reliableTextFifo_.read(tmpBuf, RELIABLE_TEXT_FIFO_SIZE) == 0)
+        {
+            receivedReliableText_ = tmpBuf;
+        }
+    }
+    
+    char* ret = new char[receivedReliableText_.size() + 1];
+    assert(ret != nullptr);
+    
+    if (receivedReliableText_.size() > 0)
+    {
+        strncpy(ret, receivedReliableText_.c_str(), receivedReliableText_.size());
+    }
+    ret[receivedReliableText_.size()] = 0;
+    return ret;
+}
+
+void FreeDVInterface::start(int, bool usingReliableText, bool verbose, const char* requestedMode)
+{
+    mode_ = Modes[0];
+    for (const auto* name : Modes)
+        if (strcmp(name, requestedMode) == 0)
+            mode_ = name;
+
+    sync_.store(0, std::memory_order_release);
+    snr_.store(0, std::memory_order_release);
+    rxFreqOffset_.store(0, std::memory_order_release);
+
+    modemStatsList_ = new MODEM_STATS[1];
+    spectrum_stats_open(&modemStatsList_[0]);
+    
+    const bool radeV2 = strcmp(mode_, "RADEV2") == 0;
+    if (!radeV2 && strcmp(mode_, Modes[0]) != 0)
+    {
+        legacy_ = std::make_unique<LegacyModem>(mode_);
+        return;
+    }
+
+    // Suppress const string warning.
+    // TBD - modelFile may be used by RADE in the future!
+    char modelFile[1];
+    modelFile[0] = 0;
+    const int flags = RADE_USE_C_ENCODER | RADE_USE_C_DECODER |
+        (radeV2 ? RADE_MODE_V2 : 0) | (verbose ? 0 : RADE_VERBOSE_0);
+    rade_ = rade_open(modelFile, flags);
+    assert(rade_ != nullptr);
+
+    // RADE V2 has an end marker but no V1 end-of-over text bits.
+    // Keep Reporter mode announcements independent of on-air text.
+    if (usingReliableText && rade_n_eoo_bits(rade_) > 0)
+    {
+        log_info("creating RADE text object");
+        radeTextPtr_ = rade_text_create();
+        assert(radeTextPtr_ != nullptr);
+
+        rade_text_set_rx_callback(radeTextPtr_, &FreeDVInterface::OnRadeTextRx_, this);
+
+        if (utFreeDVMode != "")
+        {
+            rade_text_enable_stats_output(radeTextPtr_, true);
+        }
+    }
+
+    float zeros[320] = {0};
+    float in_features[5*NB_TOTAL_FEATURES] = {0};
+    fargan_init(&fargan_);
+    fargan_cont(&fargan_, zeros, in_features);
+
+    lpcnetEncState_ = lpcnet_encoder_create();
+    assert(lpcnetEncState_ != nullptr);
+}
+
+void FreeDVInterface::stop()
+{
+    legacy_.reset();
+    spectrum_stats_close(&modemStatsList_[0]);
+    delete[] modemStatsList_;
+    modemStatsList_ = nullptr;
+    
+    if (radeTextPtr_ != nullptr)
+    {
+        rade_text_destroy(radeTextPtr_);
+        radeTextPtr_ = nullptr;
+    }
+    
+    modemStatsList_ = nullptr;
+
+    if (rade_ != nullptr)
+    {
+        rade_close(rade_);
+    }
+    rade_ = nullptr;
+
+    if (lpcnetEncState_ != nullptr)
+    {
+        lpcnet_encoder_destroy(lpcnetEncState_);
+    }
+    lpcnetEncState_ = nullptr;
+    radeTxStep_ = nullptr;
+}
+
+int FreeDVInterface::getTotalBits()
+{
+    // Special case for RADE.
+    return 1;
+}
+
+int FreeDVInterface::getTotalBitErrors()
+{
+    // Special case for RADE.
+    return 0;
+}
+
+float FreeDVInterface::getVariance() const
+{
+    // Special case for RADE.
+    return 0.0;
+}
+
+const char* FreeDVInterface::getCurrentModeStr() const
+{
+    return mode_;
+}
+
+const char* FreeDVInterface::getCurrentTxModeStr() const
+{
+    return mode_;
+}
+
+int FreeDVInterface::getSync() const
+{
+    return sync_.load(std::memory_order_acquire);
+}
+
+int FreeDVInterface::getTxModemSampleRate() const FREEDV_NONBLOCKING
+{
+    if (legacy_) return legacy_->modemRate();
+    return RADE_MODEM_SAMPLE_RATE;
+}
+
+int FreeDVInterface::getTxSpeechSampleRate() const
+{
+    if (legacy_) return legacy_->speechRate();
+    return RADE_SPEECH_SAMPLE_RATE;
+}
+
+int FreeDVInterface::getTxNumSpeechSamples() const
+{
+    if (legacy_) return legacy_->txSpeechSamples();
+    return rade_n_features_in_out(rade_) * LPCNET_FRAME_SIZE / NB_TOTAL_FEATURES;
+}
+
+int FreeDVInterface::getTxNNomModemSamples() const FREEDV_NONBLOCKING
+{
+    if (legacy_) return legacy_->txModemSamples();
+    // Verified that rade_api.c from librade has no unbounded operations
+    // as of 2025-10-03.
+    FREEDV_BEGIN_VERIFIED_SAFE
+    return std::max(rade_n_tx_out(rade_), radeTxStep_ != nullptr ? radeTxStep_->eooLengthInSamples() : rade_n_tx_eoo_out(rade_));
+    FREEDV_END_VERIFIED_SAFE
+}
+
+int FreeDVInterface::getRxModemSampleRate() const
+{
+    if (legacy_) return legacy_->modemRate();
+    return RADE_MODEM_SAMPLE_RATE;
+}
+
+int FreeDVInterface::getRxNumModemSamples() const
+{
+    if (legacy_) return legacy_->rxModemSamples();
+    return rade_nin_max(rade_);
+}
+
+int FreeDVInterface::getRxNumSpeechSamples() const FREEDV_NONBLOCKING
+{
+    if (legacy_) return legacy_->rxSpeechSamples();
+    return rade_n_features_in_out(rade_) * LPCNET_FRAME_SIZE / NB_TOTAL_FEATURES;
+}
+
+int FreeDVInterface::getRxSpeechSampleRate() const FREEDV_NONBLOCKING
+{
+    if (legacy_) return legacy_->speechRate();
+    return RADE_SPEECH_SAMPLE_RATE;
+}
+
+void FreeDVInterface::setReliableText(const char* callsign)
+{
+    if (rade_ != nullptr && radeTextPtr_ != nullptr)
+    {
+        log_info("generating RADE text string");
+        int nsyms = rade_n_eoo_bits(rade_);
+        float* eooSyms = new float[nsyms];
+        assert(eooSyms);
+
+        rade_text_generate_tx_string(radeTextPtr_, callsign, strlen(callsign), eooSyms, nsyms);
+        rade_tx_set_eoo_bits(rade_, eooSyms);
+
+        delete[] eooSyms;
+    }
+}
+
+float FreeDVInterface::getSNREstimate()
+{
+    return (getSync() ? snr_.load(std::memory_order_acquire) : 0);
+}
+
+float FreeDVInterface::getCurrentRxModemOffset()
+{
+    // Read from the GUI thread, so use the copy the RX thread publishes
+    // rather than reading the modem state it's updating.
+    return rxFreqOffset_.load(std::memory_order_acquire);
+}
+
+IPipelineStep* FreeDVInterface::createTransmitPipeline(
+    int inputSampleRate, 
+    int outputSampleRate) 
+{
+    auto pipeline = new AudioPipeline(inputSampleRate, outputSampleRate);
+    if (legacy_)
+    {
+        pipeline->appendPipelineStep(legacy_->transmitStep());
+        return pipeline;
+    }
+
+    // Special handling for RADE. Note that ParallelStep is not being used
+    // as it has known issues with Bluetooth and macOS (but only with RADE;
+    // analog and legacy modes appear to function properly).
+    radeTxStep_ = new RADETransmitStep(rade_, lpcnetEncState_);
+        
+    pipeline->appendPipelineStep(radeTxStep_);
+    return pipeline;
+}
+
+IPipelineStep* FreeDVInterface::createReceivePipeline(
+    int inputSampleRate, int outputSampleRate,
+    realtime_fp<std::atomic<int>*()> const& getRxStateFn,
+    realtime_fp<float()> const& getFreqOffsetFn,
+    realtime_fp<float*()> const& getSigPwrAvgFn)
+{
+    if (legacy_)
+    {
+        auto pipeline = new AudioPipeline(inputSampleRate, outputSampleRate);
+        pipeline->appendPipelineStep(legacy_->receiveStep(sync_, snr_, rxFreqOffset_, getRxStateFn, getFreqOffsetFn));
+        return pipeline;
+    }
+
+    std::shared_ptr<ReceivePipelineState> state = std::make_shared<ReceivePipelineState>();
+    assert(state != nullptr);
+
+    state->getRxStateFn = getRxStateFn;
+    state->getFreqOffsetFn = getFreqOffsetFn;
+    state->getSigPwrAvgFn = getSigPwrAvgFn;
+   
+    auto rxStep = new RADEReceiveStep(rade_, &fargan_, radeTextPtr_, +[](RADEReceiveStep* step) FREEDV_NONBLOCKING {
+        FreeDVInterface* state = (FreeDVInterface*)step->getStateObj();
+        auto finalSync = step->getSync();
+        (*step->getRxStateFn()()).store(finalSync, std::memory_order_release);
+        if (finalSync)
+        {
+            state->snr_.store(step->getSnr(), std::memory_order_release);
+        }
+        state->sync_.store(finalSync, std::memory_order_release);
+
+        // Verified that rade_freq_offset() is a simple getter as of 2026-10-22.
+        FREEDV_BEGIN_VERIFIED_SAFE
+        state->rxFreqOffset_.store(rade_freq_offset(state->rade_), std::memory_order_release);
+        FREEDV_END_VERIFIED_SAFE
+    }, getFreqOffsetFn);
+    rxStep->setStateObj(this);
+    rxStep->setRxStateFn(getRxStateFn);
+
+    auto pipeline = new AudioPipeline(inputSampleRate, outputSampleRate);
+    pipeline->appendPipelineStep(rxStep);
+     
+    auto bwExpandStep = new BandwidthExpandStep();
+    auto bwExpandBypass = new AudioPipeline(bwExpandStep->getInputSampleRate(), bwExpandStep->getOutputSampleRate());
+        
+    auto eitherOrBwExpandStep = new EitherOrStep(
+        +[]() FREEDV_NONBLOCKING { return g_bwExpandEnabled.load(std::memory_order_acquire); },
+        bwExpandStep,
+        bwExpandBypass
+    );
+    pipeline->appendPipelineStep(eitherOrBwExpandStep);
+
+    return pipeline;
+}
+
+void FreeDVInterface::prepareAudioThread()
+{
+    if (legacy_) LegacyModem::prepareAudioThread();
+}
+
+void FreeDVInterface::releaseAudioThread()
+{
+    if (legacy_) LegacyModem::releaseAudioThread();
+}
+
+void FreeDVInterface::restartTxVocoder() FREEDV_NONBLOCKING
+{ 
+    if (radeTxStep_) radeTxStep_->restartVocoder(); 
+}

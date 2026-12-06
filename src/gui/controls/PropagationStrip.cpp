@@ -1,0 +1,267 @@
+#include "PropagationStrip.h"
+#include "../util/HorizonPalette.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <numbers>
+#include <memory>
+#include <wx/dcbuffer.h>
+#include <wx/graphics.h>
+#include <wx/intl.h>
+#include <wx/timer.h>
+#if wxUSE_WEBREQUEST && wxUSE_XML
+#include <wx/mstream.h>
+#include <wx/webrequest.h>
+#include <wx/xml/xml.h>
+#endif
+
+namespace
+{
+constexpr int HourMs = 60 * 60 * 1000;
+constexpr double Pi = std::numbers::pi;
+constexpr int Unknown = -1;
+constexpr int MaxPayload = 64 * 1024;
+const char* BandNames[] = {"80m-40m", "30m-20m", "17m-15m", "12m-10m"};
+const char* LowBands[] = {"80m", "30m", "17m", "12m"};
+const char* HighBands[] = {"40m", "20m", "15m", "10m"};
+
+class PropagationStrip final : public wxPanel
+{
+public:
+    explicit PropagationStrip(wxWindow* parent)
+        : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE)
+    {
+        SetName("main.propagation");
+        SetMinSize(FromDIP(wxSize(0, 43)));
+        SetBackgroundStyle(wxBG_STYLE_PAINT);
+        SetBackgroundColour(HorizonPalette::Banner);
+        Bind(wxEVT_PAINT, &PropagationStrip::Paint, this);
+        Bind(wxEVT_SIZE, [this](wxSizeEvent& event) { Refresh(false); event.Skip(); });
+        UpdateDescription();
+#if wxUSE_WEBREQUEST && wxUSE_XML
+        Bind(wxEVT_TIMER, [this](wxTimerEvent&) { Poll(); }, timer_.GetId());
+        Bind(wxEVT_WEBREQUEST_STATE, &PropagationStrip::OnRequest, this);
+        timer_.Start(HourMs);
+        CallAfter([this] { Poll(); });
+#endif
+    }
+
+    ~PropagationStrip() override
+    {
+#if wxUSE_WEBREQUEST && wxUSE_XML
+        if (request_.IsOk() && request_.GetState() == wxWebRequest::State_Active) request_.Cancel();
+#endif
+    }
+
+private:
+    std::array<int, 3> indices_{Unknown, Unknown, Unknown};
+    std::array<std::array<int, 2>, 4> bands_{{
+        {Unknown, Unknown}, {Unknown, Unknown}, {Unknown, Unknown}, {Unknown, Unknown}
+    }};
+    wxString observed_;
+    bool unavailable_ = true;
+
+    static wxString Value(int value)
+    {
+        return value == Unknown ? wxString(wxS("—")) : wxString::Format("%d", value);
+    }
+
+    void UpdateDescription()
+    {
+        const wxString description = wxString::Format("SFI %s  K %s  A %s",
+            Value(indices_[0]), Value(indices_[1]), Value(indices_[2]));
+        SetLabel(description);
+        wxString details = description + "\n" + _("Source: HamQSL (N0NBH)");
+        if (!observed_.empty()) details += "\n" + observed_;
+        if (unavailable_) details += "\n" + _("Latest update unavailable");
+        SetToolTip(details);
+        Refresh(false);
+    }
+
+#if wxUSE_WEBREQUEST && wxUSE_XML
+    wxTimer timer_{this};
+    wxWebRequest request_;
+
+    void Poll()
+    {
+        if (request_.IsOk() && request_.GetState() == wxWebRequest::State_Active) return;
+        request_ = wxWebSession::GetDefault().CreateRequest(this, "https://www.hamqsl.com/solarxml.php");
+        if (!request_.IsOk()) return;
+        request_.SetHeader("Accept", "text/xml");
+        request_.SetHeader("User-Agent", "HorizonFREEDV/1.0");
+        request_.SetStorage(wxWebRequest::Storage_Memory);
+        request_.Start();
+    }
+
+    void OnRequest(wxWebRequestEvent& event)
+    {
+        switch (event.GetState())
+        {
+            case wxWebRequest::State_Completed:
+                unavailable_ = event.GetResponse().GetStatus() != 200 || !Read(event.GetResponse().AsString());
+                break;
+            case wxWebRequest::State_Failed:
+            case wxWebRequest::State_Cancelled:
+            case wxWebRequest::State_Unauthorized:
+                unavailable_ = true;
+                break;
+            default:
+                return;
+        }
+        UpdateDescription();
+    }
+
+    bool Read(const wxString& xml)
+    {
+        const auto utf8 = xml.ToUTF8();
+        if (!utf8.length() || utf8.length() > MaxPayload ||
+            xml.Contains("<!DOCTYPE") || xml.Contains("<!ENTITY"))
+            return false;
+
+        wxMemoryInputStream input(utf8.data(), utf8.length());
+        wxXmlDocument document;
+        if (!document.Load(input)) return false;
+        const auto child = [](const wxXmlNode* node, const wxString& name) -> const wxXmlNode* {
+            if (!node) return nullptr;
+            for (auto item = node->GetChildren(); item; item = item->GetNext())
+                if (item->GetType() == wxXML_ELEMENT_NODE && item->GetName() == name) return item;
+            return nullptr;
+        };
+        const auto* solar = child(document.GetRoot(), "solardata");
+        const auto* stamp = child(solar, "updated");
+        if (!stamp || stamp->GetNodeContent().Trim().empty()) return false;
+        const auto index = [&](const char* name, long minimum, long maximum) {
+            const auto* node = child(solar, name);
+            long value;
+            return node && node->GetNodeContent().Trim().Trim(false).ToLong(&value) &&
+                value >= minimum && value <= maximum ? int(value) : Unknown;
+        };
+        const std::array values{index("solarflux", 50, 500), index("kindex", 0, 9), index("aindex", 0, 400)};
+        decltype(bands_) conditions;
+        for (auto& band : conditions) band.fill(Unknown);
+        const auto* list = child(solar, "calculatedconditions");
+        if (list)
+        {
+            for (auto node = list->GetChildren(); node; node = node->GetNext())
+            {
+                if (node->GetName() != "band") continue;
+                const auto band = node->GetAttribute("name");
+                const auto time = node->GetAttribute("time");
+                const auto level = node->GetNodeContent().Trim().Trim(false);
+                if (time != "day" && time != "night") continue;
+                for (size_t i = 0; i < conditions.size(); ++i)
+                {
+                    if (band != BandNames[i]) continue;
+                    conditions[i][time == "night"] =
+                        level == "Good" ? 2 : level == "Fair" ? 1 : level == "Poor" ? 0 : Unknown;
+                }
+            }
+        }
+
+        const bool known = std::any_of(values.begin(), values.end(), [](int v) { return v != Unknown; }) ||
+            std::any_of(conditions.begin(), conditions.end(), [](const auto& p) { return p[0] != Unknown || p[1] != Unknown; });
+        if (!known) return false;
+        indices_ = values;
+        bands_ = conditions;
+        observed_ = stamp->GetNodeContent().Trim().Trim(false).Left(48);
+        return true;
+    }
+#endif
+
+    void Paint(wxPaintEvent&)
+    {
+        using namespace HorizonPalette;
+        wxAutoBufferedPaintDC dc(this);
+        dc.SetBackground(wxBrush(Banner));
+        dc.Clear();
+        std::unique_ptr<wxGraphicsContext> g(wxGraphicsContext::Create(dc));
+        if (!g) return;
+
+        const double dpi = FromDIP(96) / 96.0;
+        const double width = GetClientSize().x / dpi;
+        const double height = GetClientSize().y / dpi;
+        if (width < 110 || height <= 2) return;
+
+        constexpr double designHeight = 43;
+        constexpr double indicesWidth = 3 * 57;
+        constexpr double fullWidth = 4 * 98 + indicesWidth;
+        const bool showBands = width >= fullWidth;
+        const double vertical = (height - 2) / designHeight;
+        const double horizontal = std::min(vertical, width / (showBands ? fullWidth : indicesWidth));
+        g->Translate(0, dpi);
+        g->Scale(dpi * horizontal, dpi * vertical);
+        const auto font = wxFontInfo(8).Bold();
+        const auto label = [&](const wxString& text, double x, double y, const wxColour& colour) {
+            g->SetFont(wxFont(font), colour);
+            double w, h;
+            g->GetTextExtent(text, &w, &h);
+            g->DrawText(text, x - w/2, y);
+        };
+        if (width < indicesWidth)
+        {
+            label(GetLabel(), width / (2 * horizontal), 15, unavailable_ ? Muted : Text);
+            return;
+        }
+
+        const std::array<wxColour, 3> palette{wxColour("#FA8469"), Waiting, Selected};
+        const auto gauge = [&](double x, double y, double value, bool ascending) {
+            constexpr double radius = 15;
+            for (int zone = 0; zone < 3; ++zone)
+            {
+                auto path = g->CreatePath();
+                for (int step = 0; step <= 8; ++step)
+                {
+                    const double angle = Pi * (1 - (zone + step / 8.0) / 3);
+                    const double px = x + radius * std::cos(angle), py = y - radius * std::sin(angle);
+                    if (step == 0) path.MoveToPoint(px, py);
+                    else path.AddLineToPoint(px, py);
+                }
+                const auto colour = value < 0 ? Border : palette[ascending ? zone : 2-zone];
+                g->SetPen(wxPen(colour, 3));
+                g->StrokePath(path);
+            }
+            if (value >= 0)
+            {
+                const double angle = Pi * (1 - std::clamp(value, 0.0, 1.0));
+                g->SetPen(wxPen(unavailable_ ? Muted : Text, 1));
+                g->StrokeLine(x, y, x + 12 * std::cos(angle), y - 12 * std::sin(angle));
+            }
+        };
+        const auto tile = [&](double x, double w) {
+            g->SetPen(wxPen(Border, 1));
+            g->SetBrush(wxBrush(Card));
+            g->DrawRoundedRectangle(x+0.5, 1.5, w-1, 40, 5);
+        };
+        double x = 0;
+        if (showBands)
+        {
+            for (size_t i = 0; i < bands_.size(); ++i, x += 98)
+            {
+                tile(x, 94);
+                gauge(x+19, 26, bands_[i][0] * 0.34 + 0.16, true);
+                gauge(x+75, 26, bands_[i][1] * 0.34 + 0.16, true);
+                label(wxString::FromAscii(LowBands[i]), x+47, 6, Text);
+                label(wxString::FromAscii(HighBands[i]), x+47, 17, Text);
+                label(_("Day"), x+19, 29, Muted);
+                label(_("Night"), x+75, 29, Muted);
+            }
+        }
+
+        const char* names[] = {"SFI", "K", "A"};
+        const double ratios[] = {(indices_[0] - 50.0) / 200, indices_[1] / 9.0, indices_[2] / 40.0};
+        for (size_t i = 0; i < indices_.size(); ++i, x += 57)
+        {
+            tile(x, 53);
+            gauge(x+26.5, 26, indices_[i] == Unknown ? -1 : ratios[i], i == 0);
+            label(wxString::Format("%s %s", wxString::FromAscii(names[i]), Value(indices_[i])),
+                x+26.5, 29, unavailable_ ? Muted : Text);
+        }
+    }
+};
+}
+
+wxPanel* CreatePropagationStrip(wxWindow* parent)
+{
+    return new PropagationStrip(parent);
+}
