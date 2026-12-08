@@ -22,6 +22,23 @@ if(WIN32)
     endif()
 endif()
 
+# Pi 500 patch: QRZ on Linux, through the desktop keyring (libsecret) and
+# libcurl. Without both, Linux builds exactly as before, QRZ switched off.
+if(UNIX AND NOT APPLE)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(HORIZON_LIBSECRET IMPORTED_TARGET libsecret-1)
+        pkg_check_modules(HORIZON_LIBCURL IMPORTED_TARGET libcurl)
+    endif()
+    if(HORIZON_LIBSECRET_FOUND AND HORIZON_LIBCURL_FOUND)
+        target_link_libraries(fdv_gui_dialogs PUBLIC PkgConfig::HORIZON_LIBSECRET PkgConfig::HORIZON_LIBCURL)
+        target_compile_definitions(fdv_gui_dialogs PRIVATE HORIZON_QRZ_LINUX)
+        message(STATUS "Horizon QRZ: ENABLED on Linux (keyring via libsecret, HTTPS via libcurl)")
+    else()
+        message(STATUS "Horizon QRZ: DISABLED on Linux (needs libsecret-1-dev and libcurl4-openssl-dev)")
+    endif()
+endif()
+
 target_compile_options(fdv_gui_dialogs PRIVATE ${WARNINGS_AS_ERRORS_FLAGS})
 
 if(HAMLIB_ADD_DEPENDENCY)

@@ -22,6 +22,22 @@
 #include <shlwapi.h>
 #include <memory>
 #endif
+#ifdef HORIZON_QRZ_LINUX
+// Pi 500 patch: QRZ on Linux. libsecret (the desktop keyring) stands in for the
+// Windows Credential Manager, libcurl for WinHTTP, and wxWidgets' own XML and
+// image code for XmlLite and WIC. The Windows code above is unchanged.
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <curl/curl.h>
+#include <libsecret/secret.h>
+#include <wx/imagjpeg.h>
+#include <wx/imagpng.h>
+#include <wx/log.h>
+#include <wx/mstream.h>
+#include <wx/uri.h>
+#include <wx/xml/xml.h>
+#endif
 
 namespace
 {
@@ -61,7 +77,7 @@ bool SaveAccount(const Account& account)
     entry.CredentialBlobSize = static_cast<DWORD>(password.size());
     return CredWriteW(&entry, 0) != FALSE;
 }
-#else
+#elif !defined(HORIZON_QRZ_LINUX)
 Account ReadAccount() { return {}; }
 #endif
 
@@ -274,11 +290,280 @@ std::map<wxString, wxString> Parse(const std::string& xml)
     return fields;
 }
 #endif
+#ifdef HORIZON_QRZ_LINUX
+// ---- Pi 500 patch: Linux QRZ support -------------------------------------
+
+// The login lives in the desktop keyring (gnome-keyring's Secret Service),
+// never in a file: one item, found by "app", carrying the username as an
+// attribute and the password as the secret.
+constexpr const char* KeyringApp = "horizon-freedv-qrz";
+
+const SecretSchema* KeyringSchema()
+{
+    static const SecretSchema schema = {
+        "org.horizonfreedv.QRZ", SECRET_SCHEMA_NONE,
+        {
+            {"app", SECRET_SCHEMA_ATTRIBUTE_STRING},
+            {"user", SECRET_SCHEMA_ATTRIBUTE_STRING},
+            {nullptr, SECRET_SCHEMA_ATTRIBUTE_STRING},
+        },
+        0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
+    };
+    return &schema;
+}
+
+Account ReadAccount()
+{
+    GError* error = nullptr;
+    GList* items = secret_password_search_sync(KeyringSchema(),
+        static_cast<SecretSearchFlags>(SECRET_SEARCH_LOAD_SECRETS | SECRET_SEARCH_UNLOCK),
+        nullptr, &error, "app", KeyringApp, nullptr);
+    if (error)
+    {
+        g_error_free(error);
+        return {};
+    }
+    Account account;
+    if (items)
+    {
+        auto* item = static_cast<SecretRetrievable*>(items->data);
+        if (GHashTable* attributes = secret_retrievable_get_attributes(item))
+        {
+            if (auto* user = static_cast<const char*>(g_hash_table_lookup(attributes, "user")))
+                account.user = wxString::FromUTF8(user);
+            g_hash_table_unref(attributes);
+        }
+        GError* secretError = nullptr;
+        if (SecretValue* value = secret_retrievable_retrieve_secret_sync(item, nullptr, &secretError))
+        {
+            if (const char* text = secret_value_get_text(value))
+                account.password = wxString::FromUTF8(text);
+            secret_value_unref(value);
+        }
+        if (secretError)
+            g_error_free(secretError);
+    }
+    g_list_free_full(items, g_object_unref);
+    return account;
+}
+
+bool ClearAccount()
+{
+    GError* error = nullptr;
+    secret_password_clear_sync(KeyringSchema(), nullptr, &error, "app", KeyringApp, nullptr);
+    if (error)
+    {
+        g_error_free(error);
+        return false;
+    }
+    return true; // also true when there was nothing to remove
+}
+
+bool SaveAccount(const Account& account)
+{
+    // One login only: clear any earlier one first, so a changed username
+    // cannot leave the old item behind to be found instead.
+    if (!ClearAccount())
+        return false;
+    const std::string user = account.user.ToStdString(wxConvUTF8);
+    const std::string password = account.password.ToStdString(wxConvUTF8);
+    GError* error = nullptr;
+    const gboolean stored = secret_password_store_sync(KeyringSchema(), SECRET_COLLECTION_DEFAULT,
+        "Horizon FREEDV: QRZ XML login", password.c_str(), nullptr, &error,
+        "app", KeyringApp, "user", user.c_str(), nullptr);
+    if (error)
+    {
+        g_error_free(error);
+        return false;
+    }
+    return stored;
+}
+
+struct Sink
+{
+    std::string* data;
+    size_t limit;
+};
+
+size_t CurlWrite(char* chunk, size_t size, size_t count, void* target)
+{
+    auto* sink = static_cast<Sink*>(target);
+    const size_t bytes = size * count;
+    if (sink->data->size() + bytes > sink->limit)
+        return 0; // over the limit: curl aborts the transfer
+    sink->data->append(chunk, bytes);
+    return bytes;
+}
+
+// As the WinHTTP version: HTTPS only, no redirects, no cookies, 200 or nothing.
+std::string Request(const wxString& host, const wxString& path, std::string* body, size_t limit)
+{
+    static std::once_flag initialised;
+    std::call_once(initialised, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
+    if (!curl)
+        throw std::runtime_error("http init");
+    const std::string url = "https://" + host.ToStdString(wxConvUTF8) + path.ToStdString(wxConvUTF8);
+    std::string response;
+    Sink sink{&response, limit};
+    curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "https");
+#else
+    curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS, long(CURLPROTO_HTTPS));
+#endif
+    curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT_MS, 4000L);
+    curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT_MS, 15000L);
+    curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, "Horizon FREEDV/3.0");
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, CurlWrite);
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &sink);
+    if (body)
+    {
+        curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, body->c_str());
+        curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE, long(body->size()));
+    }
+    if (curl_easy_perform(curl.get()) != CURLE_OK)
+        throw std::runtime_error("http request");
+    long status = 0;
+    curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
+    if (status != 200)
+        throw std::runtime_error("http status");
+    return response;
+}
+
+std::string Post(std::string body)
+{
+    return Request("xmldata.qrz.com", "/xml/current/", &body, 1024 * 1024);
+}
+
+// Reads a PNG's or JPEG's size from its header, so an oversized photo is
+// refused BEFORE it is decoded (the Pi 500 has little memory to spare).
+bool PhotoDimensions(const std::string& bytes, uint32_t& width, uint32_t& height)
+{
+    auto at = [&](size_t i) { return uint32_t(static_cast<unsigned char>(bytes[i])); };
+    static const char png[] = "\x89PNG\r\n\x1a\n";
+    if (bytes.size() >= 24 && std::memcmp(bytes.data(), png, 8) == 0)
+    {
+        width = at(16) << 24 | at(17) << 16 | at(18) << 8 | at(19);
+        height = at(20) << 24 | at(21) << 16 | at(22) << 8 | at(23);
+        return true;
+    }
+    if (bytes.size() >= 4 && at(0) == 0xFF && at(1) == 0xD8)
+    {
+        size_t i = 2;
+        while (i + 9 < bytes.size())
+        {
+            if (at(i) != 0xFF) return false;
+            const uint32_t marker = at(i + 1);
+            if (marker == 0xFF) { ++i; continue; }
+            if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) { i += 2; continue; }
+            const uint32_t length = at(i + 2) << 8 | at(i + 3);
+            if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC)
+            {
+                height = at(i + 5) << 8 | at(i + 6);
+                width = at(i + 7) << 8 | at(i + 8);
+                return true;
+            }
+            if (length < 2) return false;
+            i += 2 + length;
+        }
+    }
+    return false; // not a PNG or JPEG we can size: refuse it
+}
+
+wxImage DecodePhoto(const std::string& encoded)
+{
+    uint32_t width = 0, height = 0;
+    if (encoded.empty() || !PhotoDimensions(encoded, width, height) || !width || !height ||
+        width > 16000 || height > 16000 || uint64_t(width) * height > 64000000)
+        return {};
+    wxMemoryInputStream input(encoded.data(), encoded.size());
+    wxImage image;
+    {
+        wxLogNull quiet;
+        if (!image.LoadFile(input, wxBITMAP_TYPE_ANY) || !image.IsOk())
+            return {};
+    }
+    const int longest = std::max(image.GetWidth(), image.GetHeight());
+    if (longest > 1600)
+    {
+        const double scale = 1600.0 / longest;
+        image.Rescale(std::max(1, int(image.GetWidth() * scale)),
+            std::max(1, int(image.GetHeight() * scale)), wxIMAGE_QUALITY_HIGH);
+    }
+    return image;
+}
+
+std::string FetchPhotoBytes(wxString url)
+{
+    url.Trim().Trim(false);
+    if (url.StartsWith("//"))
+        url.Prepend("https:");
+    // Only QRZ-hosted images are retrieved, using HTTPS and no credentials.
+    wxURI uri(url);
+    const wxString scheme = uri.GetScheme().Lower();
+    if ((scheme != "https" && scheme != "http") || uri.HasUserInfo())
+        return {};
+    if (uri.HasPort() && !((scheme == "https" && uri.GetPort() == "443") ||
+                           (scheme == "http" && uri.GetPort() == "80")))
+        return {};
+    wxString host = uri.GetServer().Lower();
+    if (host != "qrz.com" && !host.EndsWith(".qrz.com"))
+        return {};
+    wxString path = uri.GetPath();
+    if (path.empty() || path.Lower().Contains("nophoto") || path.Lower().Contains("noimage"))
+        return {};
+    if (uri.HasQuery())
+        path += "?" + uri.GetQuery();
+    try { return Request(host, path, nullptr, 6 * 1024 * 1024); }
+    catch (const std::runtime_error&) { return {}; }
+}
+
+std::map<wxString, wxString> Parse(const std::string& xml)
+{
+    // As XmlLite with DTD processing prohibited: refuse DTDs outright.
+    if (xml.find("<!DOCTYPE") != std::string::npos || xml.find("<!ENTITY") != std::string::npos)
+        throw std::runtime_error("xml dtd");
+    wxMemoryInputStream input(xml.data(), xml.size());
+    wxXmlDocument document;
+    {
+        wxLogNull quiet; // a parse error must not pop up a dialog from this thread
+        if (!document.Load(input))
+            throw std::runtime_error("xml response");
+    }
+    const wxXmlNode* root = document.GetRoot();
+    if (!root || root->GetName() != "QRZDatabase")
+        throw std::runtime_error("xml response");
+    std::map<wxString, wxString> fields;
+    for (auto* group = root->GetChildren(); group; group = group->GetNext())
+    {
+        if (group->GetType() != wxXML_ELEMENT_NODE)
+            continue;
+        const wxString groupName = group->GetName();
+        if (groupName != "Session" && groupName != "Callsign")
+            continue;
+        for (auto* field = group->GetChildren(); field; field = field->GetNext())
+            if (field->GetType() == wxXML_ELEMENT_NODE)
+                fields[groupName + "/" + field->GetName()] += field->GetNodeContent();
+    }
+    return fields;
+}
+#endif // HORIZON_QRZ_LINUX
 }
 
 QrzPanel::QrzPanel(wxWindow* parent) : wxPanel(parent)
 {
     SetName("main.qrzPanel");
+#ifdef HORIZON_QRZ_LINUX
+    // Pi 500 patch: QRZ photos are JPEG or PNG; register the decoders here, on
+    // the main thread, as nothing else in Horizon does on Linux.
+    if (!wxImage::FindHandler(wxBITMAP_TYPE_JPEG))
+        wxImage::AddHandler(new wxJPEGHandler);
+    if (!wxImage::FindHandler(wxBITMAP_TYPE_PNG))
+        wxImage::AddHandler(new wxPNGHandler);
+#endif
     SetBackgroundColour(HorizonPalette::Card);
     SetForegroundColour(HorizonPalette::Text);
     auto frame = new wxBoxSizer(wxHORIZONTAL);
@@ -374,7 +659,7 @@ QrzPanel::QrzPanel(wxWindow* parent) : wxPanel(parent)
 
 void QrzPanel::ShowAccountSettings()
 {
-#ifdef __WXMSW__
+#if defined(__WXMSW__) || defined(HORIZON_QRZ_LINUX)
     auto account = ReadAccount();
     wxDialog dialog(this, wxID_ANY, _("QRZ account"));
     auto outer = new wxBoxSizer(wxVERTICAL);
@@ -400,11 +685,19 @@ void QrzPanel::ShowAccountSettings()
     dialog.SetSizerAndFit(outer);
     dialog.CentreOnParent();
     remove->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
+#ifdef __WXMSW__
         if (!CredDeleteW(CredentialName, CRED_TYPE_GENERIC, 0) && GetLastError() != ERROR_NOT_FOUND)
         {
             wxMessageBox(_("Windows could not remove the QRZ credentials."), _("QRZ account"), wxOK | wxICON_ERROR, &dialog);
             return;
         }
+#else
+        if (!ClearAccount())
+        {
+            wxMessageBox(_("The keyring could not remove the QRZ credentials."), _("QRZ account"), wxOK | wxICON_ERROR, &dialog);
+            return;
+        }
+#endif
         dialog.EndModal(wxID_APPLY);
     });
     dialog.Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
@@ -416,7 +709,11 @@ void QrzPanel::ShowAccountSettings()
         }
         if (!SaveAccount({name, password->GetValue()}))
         {
+#ifdef __WXMSW__
             wxMessageBox(_("Windows could not save the QRZ credentials."), _("QRZ account"), wxOK | wxICON_ERROR, &dialog);
+#else
+            wxMessageBox(_("The keyring could not save the QRZ credentials. Is it unlocked?"), _("QRZ account"), wxOK | wxICON_ERROR, &dialog);
+#endif
             return;
         }
         dialog.EndModal(wxID_OK);
@@ -518,7 +815,7 @@ void QrzPanel::Poll(wxTimerEvent&)
 QrzPanel::Result QrzPanel::Fetch(const wxString& user, const wxString& password,
     const wxString& currentSession, const wxString& call)
 {
-#ifdef __WXMSW__
+#if defined(__WXMSW__) || defined(HORIZON_QRZ_LINUX)
     Result result;
     result.session = currentSession;
     for (int attempt = 0; attempt < 2; ++attempt)
@@ -562,7 +859,7 @@ QrzPanel::Result QrzPanel::Fetch(const wxString& user, const wxString& password,
 
 wxImage QrzPanel::DecodePhotoBytes(const std::string& bytes)
 {
-#ifdef __WXMSW__
+#if defined(__WXMSW__) || defined(HORIZON_QRZ_LINUX)
     return DecodePhoto(bytes);
 #else
     (void)bytes;
