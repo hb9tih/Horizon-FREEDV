@@ -62,7 +62,11 @@ endif()
 
 # Build the legacy modem library against that separate vocoder.
 ExternalProject_Add(build_codec2
-   SOURCE_DIR "${HORIZON_THIRD_PARTY_DIR}/codec2-1.2.0"
+   # Pi 500 patch: copy codec2 into the build tree. Pointing SOURCE_DIR into
+   # third_party/ breaks CMAKE_DISABLE_SOURCE_CHANGES on CMake 3.25 (Debian 12).
+   SOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/horizon_codec2_src"
+   DOWNLOAD_COMMAND ${CMAKE_COMMAND} -E copy_directory
+       "${HORIZON_THIRD_PARTY_DIR}/codec2-1.2.0" "<SOURCE_DIR>"
    BINARY_DIR horizon_codec2_build
    CMAKE_ARGS ${CODEC2_CMAKE_ARGS} -DLPCNET_BUILD_DIR=${HORIZON_LPCNET_DIR}
    DEPENDS build_horizon_lpcnet
