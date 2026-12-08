@@ -22,7 +22,8 @@ constexpr int HourMs = 60 * 60 * 1000;
 constexpr double Pi = std::numbers::pi;
 constexpr int Unknown = -1;
 constexpr int MaxPayload = 64 * 1024;
-const char* BandNames[] = {"80m-40m", "30m-20m", "17m-15m", "12m-10m"};
+// Pi 500 patch: unused when wxWidgets lacks wxWebRequest (Debian 12's 3.2.2).
+[[maybe_unused]] const char* BandNames[] = {"80m-40m", "30m-20m", "17m-15m", "12m-10m"};
 const char* LowBands[] = {"80m", "30m", "17m", "12m"};
 const char* HighBands[] = {"40m", "20m", "15m", "10m"};
 

@@ -1,4 +1,9 @@
 set(WARNINGS_AS_ERRORS_FLAGS -Wall -Wextra -Werror -Wno-null-pointer-subtraction)
+# Pi 500 patch: Horizon is developed under Clang; GCC 12 (Debian 12) warns on
+# different things, so keep the warnings but do not stop the build on them.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(WARNINGS_AS_ERRORS_FLAGS -Wall -Wextra)
+endif()
 
 set(FREEDV_SOURCES
     main.cpp
