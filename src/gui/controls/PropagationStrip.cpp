@@ -11,9 +11,28 @@
 #include <wx/intl.h>
 #include <wx/timer.h>
 #if wxUSE_WEBREQUEST && wxUSE_XML
+#define HORIZON_PROP_WX 1
+#elif defined(HORIZON_HTTP_CURL) && wxUSE_XML
+// Pi 500 patch: Debian 12's wxWidgets 3.2.2 is built without wxWebRequest, so
+// the HamQSL fetch goes through libcurl on a worker thread instead. Reading
+// and drawing the data are the author's code, unchanged.
+#define HORIZON_PROP_CURL 1
+#endif
+#if defined(HORIZON_PROP_WX) || defined(HORIZON_PROP_CURL)
+#define HORIZON_PROP_FETCH 1
 #include <wx/mstream.h>
-#include <wx/webrequest.h>
 #include <wx/xml/xml.h>
+#endif
+#if defined(HORIZON_PROP_WX)
+#include <wx/webrequest.h>
+#endif
+#if defined(HORIZON_PROP_CURL)
+#include <chrono>
+#include <future>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <curl/curl.h>
 #endif
 
 namespace
@@ -40,9 +59,15 @@ public:
         Bind(wxEVT_PAINT, &PropagationStrip::Paint, this);
         Bind(wxEVT_SIZE, [this](wxSizeEvent& event) { Refresh(false); event.Skip(); });
         UpdateDescription();
-#if wxUSE_WEBREQUEST && wxUSE_XML
+#if defined(HORIZON_PROP_WX)
         Bind(wxEVT_TIMER, [this](wxTimerEvent&) { Poll(); }, timer_.GetId());
         Bind(wxEVT_WEBREQUEST_STATE, &PropagationStrip::OnRequest, this);
+        timer_.Start(HourMs);
+        CallAfter([this] { Poll(); });
+#elif defined(HORIZON_PROP_CURL)
+        curl_global_init(CURL_GLOBAL_DEFAULT); // main thread, before any worker
+        Bind(wxEVT_TIMER, [this](wxTimerEvent&) { Poll(); }, timer_.GetId());
+        Bind(wxEVT_TIMER, [this](wxTimerEvent&) { Collect(); }, collect_.GetId());
         timer_.Start(HourMs);
         CallAfter([this] { Poll(); });
 #endif
@@ -50,7 +75,7 @@ public:
 
     ~PropagationStrip() override
     {
-#if wxUSE_WEBREQUEST && wxUSE_XML
+#if defined(HORIZON_PROP_WX)
         if (request_.IsOk() && request_.GetState() == wxWebRequest::State_Active) request_.Cancel();
 #endif
     }
@@ -80,7 +105,7 @@ private:
         Refresh(false);
     }
 
-#if wxUSE_WEBREQUEST && wxUSE_XML
+#if defined(HORIZON_PROP_WX)
     wxTimer timer_{this};
     wxWebRequest request_;
 
@@ -112,7 +137,98 @@ private:
         }
         UpdateDescription();
     }
+#endif // HORIZON_PROP_WX
 
+#if defined(HORIZON_PROP_CURL)
+    wxTimer timer_{this};    // hourly, as the wxWebRequest version
+    wxTimer collect_{this};  // checks the worker's result
+    std::future<std::string> pending_;
+
+    static size_t Write(char* chunk, size_t size, size_t count, void* target)
+    {
+        auto* body = static_cast<std::string*>(target);
+        const size_t bytes = size * count;
+        if (body->size() + bytes > size_t(MaxPayload))
+            return 0; // over the limit: abort
+        body->append(chunk, bytes);
+        return bytes;
+    }
+
+    // Worker thread: HTTPS only, IPv4 only (the Pi 500's router stalls paired
+    // IPv4+IPv6 DNS lookups; it has no IPv6), no redirects, 200 or nothing.
+    static std::string Fetch()
+    {
+        std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
+        if (!curl) throw std::runtime_error("http init");
+        std::string body;
+        curl_slist* headers = curl_slist_append(nullptr, "Accept: text/xml");
+        std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headerList(headers, curl_slist_free_all);
+        curl_easy_setopt(curl.get(), CURLOPT_URL, "https://www.hamqsl.com/solarxml.php");
+#if LIBCURL_VERSION_NUM >= 0x075500
+        curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "https");
+#else
+        curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS, long(CURLPROTO_HTTPS));
+#endif
+        curl_easy_setopt(curl.get(), CURLOPT_IPRESOLVE, long(CURL_IPRESOLVE_V4));
+        curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 0L);
+        curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+        curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT_MS, 20000L);
+        curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, "HorizonFREEDV/1.0");
+        curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, &PropagationStrip::Write);
+        curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &body);
+        if (curl_easy_perform(curl.get()) != CURLE_OK) throw std::runtime_error("http request");
+        long status = 0;
+        curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
+        if (status != 200) throw std::runtime_error("http status");
+        return body;
+    }
+
+    void Poll()
+    {
+        if (pending_.valid()) return; // one fetch at a time
+        std::promise<std::string> promise;
+        pending_ = promise.get_future();
+        try
+        {
+            std::thread([promise = std::move(promise)]() mutable {
+                try { promise.set_value(Fetch()); }
+                catch (...) { promise.set_exception(std::current_exception()); }
+            }).detach();
+            collect_.Start(250);
+        }
+        catch (...)
+        {
+            pending_ = {};
+            unavailable_ = true;
+            UpdateDescription();
+        }
+    }
+
+    void Collect()
+    {
+        if (!pending_.valid() || pending_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            return;
+        collect_.Stop();
+        try
+        {
+            const std::string body = pending_.get();
+            wxString xml = wxString::FromUTF8(body.data(), body.size());
+            if (xml.empty() && !body.empty())
+                xml = wxString(body.data(), wxConvISO8859_1, body.size());
+            unavailable_ = !Read(xml);
+        }
+        catch (...)
+        {
+            pending_ = {};
+            unavailable_ = true;
+        }
+        UpdateDescription();
+    }
+#endif // HORIZON_PROP_CURL
+
+#if defined(HORIZON_PROP_FETCH)
     bool Read(const wxString& xml)
     {
         const auto utf8 = xml.ToUTF8();
