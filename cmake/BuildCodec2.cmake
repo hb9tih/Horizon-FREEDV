@@ -24,6 +24,15 @@ if(BUILD_OSX_UNIVERSAL)
     set(CODEC2_CMAKE_ARGS ${CODEC2_CMAKE_ARGS} -DBUILD_OSX_UNIVERSAL=1)
 endif(BUILD_OSX_UNIVERSAL)
 
+# Pi 500 patch: with DISABLE_CPU_OPTIMIZATION=ON, LPCNet presumes every CPU
+# feature and picks -mavx (x86 only); its NEON branch adds -mfpu=neon, which
+# aarch64 GCC rejects too. On anything not x86, turn them all off: LPCNet's
+# vec.h uses NEON on aarch64 through __ARM_NEON without any flag.
+set(HORIZON_LPCNET_CPU_ARGS "")
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|i.86|x86)$")
+    set(HORIZON_LPCNET_CPU_ARGS -DAVX=OFF -DAVX2=OFF -DSSE=OFF -DNEON=OFF)
+endif()
+
 # FreeDV 2020 requires the original LPCNet model, separate from RADE.
 include(ExternalProject)
 set(HORIZON_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
@@ -44,7 +53,7 @@ ExternalProject_Add(build_horizon_lpcnet
     BINARY_DIR "${HORIZON_LPCNET_DIR}"
     PATCH_COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${HORIZON_THIRD_PARTY_DIR}/lpcnet_191005_v1.0.tgz" "<BINARY_DIR>/lpcnet_191005_v1.0.tgz"
-    CMAKE_ARGS ${CODEC2_CMAKE_ARGS} -DDISABLE_CPU_OPTIMIZATION=ON
+    CMAKE_ARGS ${CODEC2_CMAKE_ARGS} -DDISABLE_CPU_OPTIMIZATION=ON ${HORIZON_LPCNET_CPU_ARGS}
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5
     BUILD_COMMAND ${CMAKE_COMMAND} --build . --target lpcnetfreedv
     BUILD_BYPRODUCTS "${HORIZON_LPCNET_LINK_FILE}"
