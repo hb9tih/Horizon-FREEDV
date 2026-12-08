@@ -251,11 +251,19 @@ FILE *ftest;
 // Config file management
 wxConfigBase *pConfig = NULL;
 
+// Pi 500 patch: Horizon's own settings file, so it never reads or
+// rewrites the stock FreeDV one (~/.freedv) on the same machine.
+wxString HorizonDefaultConfigPath()
+{
+    return wxFileName(wxGetHomeDir(), wxT(".horizon-freedv")).GetFullPath();
+}
+
 // Name used for the separate state-store config object (distinct from the main
 // app config so the last-used path is readable regardless of which backend is
 // active).  On Windows this becomes HKCU\Software\CODEC2-Project\FreeDV-State;
 // on macOS/Linux it becomes a file in the per-user config directory.
-static const wxChar* const FREEDV_STATE_APP_NAME    = wxT("FreeDV-State");
+// Pi 500 patch: Horizon keeps its own state, apart from FreeDV RADE's.
+static const wxChar* const FREEDV_STATE_APP_NAME    = wxT("Horizon-FreeDV-State");
 static const wxChar* const FREEDV_VENDOR_NAME = wxT("CODEC2-Project");
 static const wxChar* const LAST_USED_CONFIG_KEY     = wxT("/LastUsedConfigFile");
 
@@ -285,7 +293,15 @@ static wxString TestConfigFile_(const wxString& name)
         return new wxFileConfig(wxT("FreeDV"), FREEDV_VENDOR_NAME, testFile, testFile, wxCONFIG_USE_LOCAL_FILE);
     }
 #endif // defined(ENABLE_TEST_AGENT) && defined(__WXMSW__)
+#if !defined(__WXMSW__)
+    // Pi 500 patch: never the stock FreeDV settings file (~/.freedv).
+    {
+        wxString horizonFile = HorizonDefaultConfigPath();
+        return new wxFileConfig(wxT("FreeDV"), FREEDV_VENDOR_NAME, horizonFile, horizonFile, wxCONFIG_USE_LOCAL_FILE);
+    }
+#else
     return wxConfigBase::Create();
+#endif // !defined(__WXMSW__)
 }
 
 static std::unique_ptr<wxConfigBase> OpenStateConfig_()
@@ -714,7 +730,7 @@ bool MainApp::OnCmdLineParsed(wxCmdLineParser& parser)
 
 #if wxCHECK_VERSION(3,3,0) && defined(__linux__)
         // For Load Default Configuration (see below for why it's this).
-        defaultConfigFile = wxFileConfig::GetLocalFile("freedv", wxCONFIG_USE_XDG | wxCONFIG_USE_SUBDIR).GetFullPath();
+        defaultConfigFile = wxFileConfig::GetLocalFile("horizon-freedv", wxCONFIG_USE_XDG | wxCONFIG_USE_SUBDIR).GetFullPath();
 #else
         // Likewise: open the default configuration now, while wxWidgets
         // would find the same one as it does when FreeDV is started
@@ -726,15 +742,15 @@ bool MainApp::OnCmdLineParsed(wxCmdLineParser& parser)
     }
     else
     {
-        wxString oldFileLocation = wxFileConfig::GetLocalFile("freedv", 0).GetFullPath();
+        wxString oldFileLocation = wxFileConfig::GetLocalFile("horizon-freedv", 0).GetFullPath();
         wxFileName tempOldFile(oldFileLocation);
 
 #if wxCHECK_VERSION(3,3,0) && defined(__linux__)
         // Execute this early during the application startup, before the
         // global wxConfig object is created.
         bool migrateSuccess = true;
-        wxString newFileLocation = wxFileConfig::GetLocalFile("freedv", wxCONFIG_USE_XDG | wxCONFIG_USE_SUBDIR).GetFullPath();
-        wxString newFileDir = wxFileConfig::GetLocalFile("freedv", wxCONFIG_USE_XDG | wxCONFIG_USE_SUBDIR).GetPath();
+        wxString newFileLocation = wxFileConfig::GetLocalFile("horizon-freedv", wxCONFIG_USE_XDG | wxCONFIG_USE_SUBDIR).GetFullPath();
+        wxString newFileDir = wxFileConfig::GetLocalFile("horizon-freedv", wxCONFIG_USE_XDG | wxCONFIG_USE_SUBDIR).GetPath();
         log_info("Determining if we need to migrate config file to standard location...");
         log_info("   Old location: %s", (const char*)oldFileLocation.ToUTF8());
         log_info("   New location: %s", (const char*)newFileLocation.ToUTF8());

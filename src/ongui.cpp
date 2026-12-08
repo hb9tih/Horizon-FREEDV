@@ -2484,7 +2484,13 @@ void MainFrame::OnToolsLoadDefaultConfig(wxCommandEvent& event)
     if (defaultConfig == nullptr)
     {
         wxConfigBase::Set(nullptr);
+#if !defined(__WXMSW__)
+        // Pi 500 patch: the Horizon settings file, never ~/.freedv.
+        wxString horizonFile = HorizonDefaultConfigPath();
+        defaultConfig = new wxFileConfig(wxT("FreeDV"), wxT("CODEC2-Project"), horizonFile, horizonFile, wxCONFIG_USE_LOCAL_FILE);
+#else
         defaultConfig = wxConfigBase::Create();
+#endif // !defined(__WXMSW__)
     }
     wxGetApp().defaultConfig = defaultConfig;
     
