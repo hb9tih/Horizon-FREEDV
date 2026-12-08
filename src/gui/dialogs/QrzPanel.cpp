@@ -413,8 +413,13 @@ std::string Request(const wxString& host, const wxString& path, std::string* bod
     curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS, long(CURLPROTO_HTTPS));
 #endif
     curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 0L);
-    curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT_MS, 4000L);
-    curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT_MS, 15000L);
+    // IPv4 only, with 10 s to connect (8 Dec 2026): on the Pi 500's 4G router a
+    // paired IPv4+IPv6 lookup stalled 8 times in 15, each for the resolver's
+    // 5 s retry, which the 4 s limit copied from WinHTTP turned into "QRZ is
+    // unavailable". IPv4-only lookups stalled 0 times in 15; the Pi has no IPv6.
+    curl_easy_setopt(curl.get(), CURLOPT_IPRESOLVE, long(CURL_IPRESOLVE_V4));
+    curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+    curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT_MS, 20000L);
     curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, "Horizon FREEDV/3.0");
     curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, CurlWrite);
@@ -424,8 +429,12 @@ std::string Request(const wxString& host, const wxString& path, std::string* bod
         curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, body->c_str());
         curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE, long(body->size()));
     }
-    if (curl_easy_perform(curl.get()) != CURLE_OK)
-        throw std::runtime_error("http request");
+    char reason[CURL_ERROR_SIZE] = {};
+    curl_easy_setopt(curl.get(), CURLOPT_ERRORBUFFER, reason);
+    const CURLcode code = curl_easy_perform(curl.get());
+    if (code != CURLE_OK)
+        throw std::runtime_error(std::string("http request: ") + curl_easy_strerror(code) +
+            (reason[0] ? std::string(" (") + reason + ")" : std::string()));
     long status = 0;
     curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
     if (status != 200)
