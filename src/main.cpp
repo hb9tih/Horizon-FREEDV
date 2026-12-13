@@ -400,33 +400,20 @@ class UlogLogTarget : public wxLog
     }
 };
 
+// HORIZON_NO_SAVE_MOVED_DEVICE (Pi 500 patch, 13 Dec 2026).
+// Upstream wrote the new device into the settings and SAVED them whenever
+// PulseAudio/PipeWire moved one of our streams. When a USB microphone drops
+// off the bus for a second, PipeWire moves the stream to whatever input is
+// left (on this station, a ".monitor" of the radio or HDMI output), and that
+// fallback was saved as the microphone for good: transmit with no mic. Now a
+// moved stream is followed for this session only and the settings are left
+// alone, so Stop/Start or a restart goes back to the chosen device. Device
+// changes made in Tools > Audio Config are saved by that dialog as before.
 template<int soundCardId, bool isOut>
 void MainFrame::handleAudioDeviceChange_(std::string const& newDeviceName)
 {
-    wxString devName = wxString::FromUTF8(newDeviceName.c_str());
-    if (soundCardId == 1)
-    {
-        if (isOut)
-        {
-            wxGetApp().appConfiguration.audioConfiguration.soundCard1Out.deviceName = devName;
-        }
-        else
-        {
-            wxGetApp().appConfiguration.audioConfiguration.soundCard1In.deviceName = devName;
-        }
-    }
-    else if (soundCardId == 2)
-    {
-        if (isOut)
-        {
-            wxGetApp().appConfiguration.audioConfiguration.soundCard2Out.deviceName = devName;
-        }
-        else
-        {
-            wxGetApp().appConfiguration.audioConfiguration.soundCard2In.deviceName = devName;
-        }
-    }
-    wxGetApp().appConfiguration.save(pConfig);
+    log_warn("Sound card %d %s stream moved to %s by the sound server; NOT saved to settings (Pi 500 patch)",
+             soundCardId, isOut ? "output" : "input", newDeviceName.c_str());
 }
 
 void MainApp::UnitTest_()
