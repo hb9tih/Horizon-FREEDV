@@ -262,8 +262,14 @@ wxString HorizonDefaultConfigPath()
 // app config so the last-used path is readable regardless of which backend is
 // active).  On Windows this becomes HKCU\Software\CODEC2-Project\FreeDV-State;
 // on macOS/Linux it becomes a file in the per-user config directory.
-// Pi 500 patch: Horizon keeps its own state, apart from FreeDV RADE's.
+// Pi 500 patch: on Linux, Horizon keeps its own state, apart from a stock
+// FreeDV installed on the same machine. Windows keeps the original
+// registry key so existing installations are unaffected.
+#if defined(__WXMSW__)
+static const wxChar* const FREEDV_STATE_APP_NAME    = wxT("FreeDV-State");
+#else
 static const wxChar* const FREEDV_STATE_APP_NAME    = wxT("Horizon-FreeDV-State");
+#endif
 static const wxChar* const FREEDV_VENDOR_NAME = wxT("CODEC2-Project");
 static const wxChar* const LAST_USED_CONFIG_KEY     = wxT("/LastUsedConfigFile");
 
