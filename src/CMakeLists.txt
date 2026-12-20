@@ -1,4 +1,9 @@
 set(WARNINGS_AS_ERRORS_FLAGS -Wall -Wextra -Werror -Wno-null-pointer-subtraction)
+# Pi 500 patch: Horizon is developed under Clang; GCC 12 (Debian 12) warns on
+# different things, so keep the warnings but do not stop the build on them.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(WARNINGS_AS_ERRORS_FLAGS -Wall -Wextra)
+endif()
 
 set(FREEDV_SOURCES
     main.cpp
@@ -200,6 +205,20 @@ target_link_libraries(freedv ${FREEDV_LINK_LIBS} ws2_32)
 else()
 target_link_libraries(freedv ${FREEDV_LINK_LIBS})
 endif(APPLE)
+
+# Pi 500 patch: the propagation strip fetches HamQSL through libcurl where
+# wxWidgets has no wxWebRequest (Debian 12's 3.2.2).
+if(UNIX AND NOT APPLE)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(HORIZON_PROP_LIBCURL IMPORTED_TARGET libcurl)
+    endif()
+    if(HORIZON_PROP_LIBCURL_FOUND)
+        target_link_libraries(freedv PkgConfig::HORIZON_PROP_LIBCURL)
+        target_compile_definitions(freedv PRIVATE HORIZON_HTTP_CURL)
+        message(STATUS "Horizon propagation strip: HamQSL fetch through libcurl")
+    endif()
+endif()
 
 if(BOOTSTRAP_WXWIDGETS)
     if(APPLE)

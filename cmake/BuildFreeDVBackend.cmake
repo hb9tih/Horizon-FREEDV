@@ -3,7 +3,9 @@ include(FetchContent)
 FetchContent_Declare(
     freedv_backend
     GIT_REPOSITORY https://github.com/freedv/freedv-backend
-    GIT_TAG v2.0-dev
+    # Pi 500 patch: pinned to the revision Horizon 1.0 was built from
+    # (REVISIONS-DU-BUILD.md), not the moving v2.0-dev tag.
+    GIT_TAG 833a74f5293e33f23fdda1850a131de10950402a
 )
 
 FetchContent_MakeAvailable(freedv_backend)

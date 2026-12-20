@@ -24,6 +24,15 @@ if(BUILD_OSX_UNIVERSAL)
     set(CODEC2_CMAKE_ARGS ${CODEC2_CMAKE_ARGS} -DBUILD_OSX_UNIVERSAL=1)
 endif(BUILD_OSX_UNIVERSAL)
 
+# Pi 500 patch: with DISABLE_CPU_OPTIMIZATION=ON, LPCNet presumes every CPU
+# feature and picks -mavx (x86 only); its NEON branch adds -mfpu=neon, which
+# aarch64 GCC rejects too. On anything not x86, turn them all off: LPCNet's
+# vec.h uses NEON on aarch64 through __ARM_NEON without any flag.
+set(HORIZON_LPCNET_CPU_ARGS "")
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|i.86|x86)$")
+    set(HORIZON_LPCNET_CPU_ARGS -DAVX=OFF -DAVX2=OFF -DSSE=OFF -DNEON=OFF)
+endif()
+
 # FreeDV 2020 requires the original LPCNet model, separate from RADE.
 include(ExternalProject)
 set(HORIZON_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
@@ -44,7 +53,7 @@ ExternalProject_Add(build_horizon_lpcnet
     BINARY_DIR "${HORIZON_LPCNET_DIR}"
     PATCH_COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${HORIZON_THIRD_PARTY_DIR}/lpcnet_191005_v1.0.tgz" "<BINARY_DIR>/lpcnet_191005_v1.0.tgz"
-    CMAKE_ARGS ${CODEC2_CMAKE_ARGS} -DDISABLE_CPU_OPTIMIZATION=ON
+    CMAKE_ARGS ${CODEC2_CMAKE_ARGS} -DDISABLE_CPU_OPTIMIZATION=ON ${HORIZON_LPCNET_CPU_ARGS}
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5
     BUILD_COMMAND ${CMAKE_COMMAND} --build . --target lpcnetfreedv
     BUILD_BYPRODUCTS "${HORIZON_LPCNET_LINK_FILE}"
@@ -62,7 +71,11 @@ endif()
 
 # Build the legacy modem library against that separate vocoder.
 ExternalProject_Add(build_codec2
-   SOURCE_DIR "${HORIZON_THIRD_PARTY_DIR}/codec2-1.2.0"
+   # Pi 500 patch: copy codec2 into the build tree. Pointing SOURCE_DIR into
+   # third_party/ breaks CMAKE_DISABLE_SOURCE_CHANGES on CMake 3.25 (Debian 12).
+   SOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/horizon_codec2_src"
+   DOWNLOAD_COMMAND ${CMAKE_COMMAND} -E copy_directory
+       "${HORIZON_THIRD_PARTY_DIR}/codec2-1.2.0" "<SOURCE_DIR>"
    BINARY_DIR horizon_codec2_build
    CMAKE_ARGS ${CODEC2_CMAKE_ARGS} -DLPCNET_BUILD_DIR=${HORIZON_LPCNET_DIR}
    DEPENDS build_horizon_lpcnet

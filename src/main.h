@@ -70,6 +70,9 @@
 #include "pipeline/modem_stats.h"
 
 #include "topFrame.h"
+
+// Pi 500 patch: Horizon's own settings file (see main.cpp).
+wxString HorizonDefaultConfigPath();
 #include "gui/dialogs/filter_frequency.h"
 #include "gui/dialogs/tot_warning.h"
 #include "gui/controls/plot.h"
